@@ -221,7 +221,7 @@ where
 
 pub fn decode_pcm_i16_le_stereo(bytes: &[u8]) -> Vec<(f32, f32)> {
     let mut out = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let l = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
         let r = i16::from_le_bytes([chunk[2], chunk[3]]) as f32 / 32768.0;
         out.push((l, r));
