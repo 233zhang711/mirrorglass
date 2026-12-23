@@ -1,4 +1,5 @@
 pub mod adb;
+pub mod audio;
 pub mod config;
 pub mod scrcpy_protocol;
 pub mod session;
@@ -7,7 +8,7 @@ pub mod win32_window;
 use adb::{AdbDevice, FileTransferSummary, RuntimePaths, RuntimeStatus};
 use config::MirrorSettings;
 use scrcpy_protocol::{encode_reset_video, encode_scan_file, encode_set_display_power};
-use session::{ActiveSession, MirrorSessionInfo};
+use session::{ActiveSession, AudioCommand, MirrorSessionInfo};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -47,6 +48,11 @@ async fn update_settings(
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_always_on_top(sanitized.always_on_top);
     }
+    if let Some(active) = state.active_session.lock().await.as_ref() {
+        if let Some(tx) = &active.audio_cmd_tx {
+            let _ = tx.send(AudioCommand::SetVolume(sanitized.audio_volume));
+        }
+    }
     let mut guard = state.settings.lock().await;
     *guard = sanitized.clone();
     Ok(sanitized)
@@ -70,12 +76,45 @@ async fn set_always_on_top(
 }
 
 #[tauri::command]
+async fn set_audio_muted(
+    state: State<'_, Arc<AppState>>,
+    muted: bool,
+) -> Result<bool, String> {
+    let guard = state.active_session.lock().await;
+    if let Some(active) = guard.as_ref() {
+        if let Some(tx) = &active.audio_cmd_tx {
+            let _ = tx.send(AudioCommand::SetMuted(muted));
+        }
+    }
+    Ok(muted)
+}
+
+#[tauri::command]
+async fn set_audio_volume(
+    state: State<'_, Arc<AppState>>,
+    volume: u32,
+) -> Result<u32, String> {
+    let clamped = volume.min(100);
+    {
+        let guard = state.active_session.lock().await;
+        if let Some(active) = guard.as_ref() {
+            if let Some(tx) = &active.audio_cmd_tx {
+                let _ = tx.send(AudioCommand::SetVolume(clamped));
+            }
+        }
+    }
+    let mut s = state.settings.lock().await;
+    s.audio_volume = clamped;
+    let _ = config::save_settings(&s);
+    Ok(clamped)
+}
+
+#[tauri::command]
 async fn start_mirror(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     serial: String,
 ) -> Result<MirrorSessionInfo, String> {
-    // Cleanly stop any existing session before starting a new one
     if let Some(prev) = state.active_session.lock().await.take() {
         prev.shutdown().await;
     }
@@ -136,6 +175,12 @@ async fn switch_to_wireless(
     serial: String,
     device_name: Option<String>,
 ) -> Result<String, String> {
+    // Gracefully stop the active USB session BEFORE running `adb tcpip 5555`
+    // so adbd restarting cannot race with an active USB session.
+    if let Some(prev) = state.active_session.lock().await.take() {
+        prev.shutdown().await;
+    }
+
     let address = adb::switch_to_wireless(&state.runtime.adb_path, &serial).await?;
     let mut s = state.settings.lock().await;
     s.remember_wifi_device(
@@ -144,6 +189,15 @@ async fn switch_to_wireless(
     );
     let _ = config::save_settings(&s);
     Ok(address)
+}
+
+#[tauri::command]
+async fn pair_wireless(
+    state: State<'_, Arc<AppState>>,
+    pair_address: String,
+    pairing_code: String,
+) -> Result<String, String> {
+    adb::pair_wireless(&state.runtime.adb_path, &pair_address, &pairing_code).await
 }
 
 #[tauri::command]
@@ -224,7 +278,6 @@ fn spawn_device_tracker(app: AppHandle, state: Arc<AppState>) {
                 }
             }
 
-            // Try ADB server push stream on 127.0.0.1:5037
             match TcpStream::connect("127.0.0.1:5037").await {
                 Ok(mut stream) => {
                     if stream.write_all(b"0012host:track-devices").await.is_ok() {
@@ -242,7 +295,8 @@ fn spawn_device_tracker(app: AppHandle, state: Arc<AppState>) {
                                     break;
                                 };
                                 let mut payload = vec![0u8; payload_len];
-                                if payload_len > 0 && stream.read_exact(&mut payload).await.is_err() {
+                                if payload_len > 0 && stream.read_exact(&mut payload).await.is_err()
+                                {
                                     break;
                                 }
                                 if let Ok(devices) = adb::list_devices(&adb_path).await {
@@ -307,11 +361,14 @@ pub fn run() {
             get_settings,
             update_settings,
             set_always_on_top,
+            set_audio_muted,
+            set_audio_volume,
             start_mirror,
             stop_mirror,
             set_display_power,
             reset_video_stream,
             switch_to_wireless,
+            pair_wireless,
             connect_wireless,
             disconnect_wireless,
             handle_dropped_files,

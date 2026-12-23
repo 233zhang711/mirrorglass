@@ -41,6 +41,16 @@ export async function setAlwaysOnTop(alwaysOnTop: boolean): Promise<boolean> {
   return invoke<boolean>("set_always_on_top", { alwaysOnTop });
 }
 
+export async function setAudioMuted(muted: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return muted;
+  return invoke<boolean>("set_audio_muted", { muted });
+}
+
+export async function setAudioVolume(volume: number): Promise<number> {
+  if (!isTauriRuntime()) return volume;
+  return invoke<number>("set_audio_volume", { volume });
+}
+
 export async function startMirror(serial: string): Promise<MirrorSessionInfo> {
   return invoke<MirrorSessionInfo>("start_mirror", { serial });
 }
@@ -65,6 +75,13 @@ export async function switchToWireless(
   deviceName?: string
 ): Promise<string> {
   return invoke<string>("switch_to_wireless", { serial, deviceName });
+}
+
+export async function pairWireless(
+  pairAddress: string,
+  pairingCode: string
+): Promise<string> {
+  return invoke<string>("pair_wireless", { pairAddress, pairingCode });
 }
 
 export async function connectWireless(address: string): Promise<string> {

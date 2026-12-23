@@ -3,17 +3,19 @@ import { concatUint8Arrays, containsSps, extractAvcCodecString } from "./h264";
 export interface DecoderCallbacks {
   onResolution?: (width: number, height: number) => void;
   onFps?: (fps: number) => void;
+  onRequestKeyframe?: () => void;
   onError?: (message: string) => void;
 }
 
 /**
- * Zero-buffering-lag hardware-accelerated H.264 WebCodecs decoder + HiDPI Canvas presenter.
+ * Zero-datamosh, ultra-low-latency hardware H.264 WebCodecs decoder + HiDPI Canvas presenter.
  *
- * Key latency guarantees:
- * 1. `hardwareAcceleration: "prefer-hardware"` + `optimizeForLatency: true`
- * 2. Single-slot latest-frame presentation: if a newer decoded frame arrives before rAF,
- *    the stale unrendered VideoFrame is closed immediately so display lag never builds up.
- * 3. Seamless Annex-B SPS/PPS caching & prepending across portrait <-> landscape rotations.
+ * Crucial H.264 integrity guarantee:
+ * - NEVER drop an individual P-frame (delta frame) mid-GOP, because subsequent P-frames reference
+ *   it and dropping even one causes severe smearing/datamoshing until the next IDR keyframe.
+ * - Latency is kept near zero AFTER decoding via a single-slot `pendingFrame` presenter (if a
+ *   newer decoded VideoFrame arrives before vsync, the stale decoded frame is closed safely
+ *   without ever corrupting the H.264 DPB reference buffer).
  */
 export class LowLatencyH264Decoder {
   private canvas: HTMLCanvasElement;
@@ -24,6 +26,7 @@ export class LowLatencyH264Decoder {
   private cachedConfig: Uint8Array | null = null;
   private configured = false;
   private awaitingKeyframe = true;
+  private lastResetRequestMs = 0;
 
   private codedWidth = 0;
   private codedHeight = 0;
@@ -94,8 +97,15 @@ export class LowLatencyH264Decoder {
       return;
     }
 
-    // Drop delta frames only if decode queue backs up significantly to prevent latency drift
-    if (!isKeyframe && this.decoder && this.decoder.decodeQueueSize > 3) {
+    // Extreme stall recovery (e.g., Windows woke from sleep / UAC freeze):
+    // Instead of dropping a single P-frame (which smears!), cleanly wait for a fresh IDR keyframe.
+    if (!isKeyframe && this.decoder && this.decoder.decodeQueueSize > 24) {
+      this.awaitingKeyframe = true;
+      const now = performance.now();
+      if (now - this.lastResetRequestMs > 1200) {
+        this.lastResetRequestMs = now;
+        this.callbacks.onRequestKeyframe?.();
+      }
       return;
     }
 
@@ -116,6 +126,11 @@ export class LowLatencyH264Decoder {
       }
     } catch (err) {
       this.awaitingKeyframe = true;
+      const now = performance.now();
+      if (now - this.lastResetRequestMs > 1200) {
+        this.lastResetRequestMs = now;
+        this.callbacks.onRequestKeyframe?.();
+      }
       console.warn("WebCodecs decode warning:", err);
     }
   }
@@ -172,7 +187,8 @@ export class LowLatencyH264Decoder {
         error: (err) => {
           this.configured = false;
           this.awaitingKeyframe = true;
-          this.callbacks.onError?.(`硬件解码器异常: ${err.message}`);
+          this.callbacks.onRequestKeyframe?.();
+          this.callbacks.onError?.(`硬件解码器恢复中: ${err.message}`);
         },
       });
     }
@@ -192,7 +208,6 @@ export class LowLatencyH264Decoder {
       this.configured = true;
       this.awaitingKeyframe = true;
     } catch (err) {
-      // Fallback codec string for unusual SPS profiles
       try {
         this.decoder.configure({
           ...config,
@@ -240,7 +255,6 @@ export class LowLatencyH264Decoder {
         const dpr = Math.min(window.devicePixelRatio || 1, 3);
         const cssW = Math.max(1, Math.round(this.canvas.clientWidth || displayW));
         const cssH = Math.max(1, Math.round(this.canvas.clientHeight || displayH));
-        // Render at native pixel density up to source phone resolution for razor-sharp clarity
         const targetW = Math.min(displayW, Math.round(cssW * dpr));
         const targetH = Math.min(displayH, Math.round(cssH * dpr));
 

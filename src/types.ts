@@ -12,6 +12,8 @@ export interface MirrorSettings {
   stayAwake: boolean;
   turnScreenOffOnStart: boolean;
   clipboardSync: boolean;
+  audioEnabled: boolean;
+  audioVolume: number;
   savedWifiDevices: SavedWifiDevice[];
 }
 
@@ -34,6 +36,7 @@ export interface MirrorSessionInfo {
   serial: string;
   wsPort: number;
   deviceName: string;
+  audioEnabled: boolean;
 }
 
 export interface FileTransferSummary {
@@ -52,5 +55,7 @@ export const DEFAULT_SETTINGS: MirrorSettings = {
   stayAwake: true,
   turnScreenOffOnStart: false,
   clipboardSync: true,
+  audioEnabled: true,
+  audioVolume: 100,
   savedWifiDevices: [],
 };

@@ -1,10 +1,11 @@
 use crate::adb::{adb_command, run_adb, RuntimePaths};
+use crate::audio::AudioPlayer;
 use crate::config::MirrorSettings;
 use crate::scrcpy_protocol::{
     encode_set_clipboard, encode_set_display_power, encode_ws_session_meta, encode_ws_text,
     encode_ws_video_packet, parse_device_name, parse_video_packet_header, read_device_message,
-    DeviceMessage, VideoPacketHeader, CODEC_ID_H264, DEVICE_NAME_FIELD_LEN, SCRCPY_VERSION,
-    WS_TAG_CLIPBOARD, WS_TAG_DEVICE_META, WS_TAG_STATUS,
+    DeviceMessage, VideoPacketHeader, CODEC_ID_H264, CODEC_ID_RAW_AUDIO, DEVICE_NAME_FIELD_LEN,
+    PACKET_FLAG_CONFIG, SCRCPY_VERSION, WS_TAG_CLIPBOARD, WS_TAG_DEVICE_META, WS_TAG_STATUS,
 };
 use crate::win32_window;
 use futures_util::{SinkExt, StreamExt};
@@ -24,12 +25,19 @@ const REMOTE_SERVER_PATH: &str = "/data/local/tmp/scrcpy-server.jar";
 
 static CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone, Copy)]
+pub enum AudioCommand {
+    SetMuted(bool),
+    SetVolume(u32),
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MirrorSessionInfo {
     pub serial: String,
     pub ws_port: u16,
     pub device_name: String,
+    pub audio_enabled: bool,
 }
 
 pub struct ActiveSession {
@@ -38,6 +46,7 @@ pub struct ActiveSession {
     pub adb_path: std::path::PathBuf,
     pub stop_tx: watch::Sender<bool>,
     pub control_tx: mpsc::UnboundedSender<Vec<u8>>,
+    pub audio_cmd_tx: Option<mpsc::UnboundedSender<AudioCommand>>,
     pub server_child: Option<Child>,
 }
 
@@ -49,8 +58,11 @@ impl ActiveSession {
             let _ = child.wait().await;
         }
         let port_spec = format!("tcp:{}", self.adb_port);
-        let _ = run_adb(&self.adb_path, &["-s", &self.serial, "forward", "--remove", &port_spec])
-            .await;
+        let _ = run_adb(
+            &self.adb_path,
+            &["-s", &self.serial, "forward", "--remove", &port_spec],
+        )
+        .await;
     }
 }
 
@@ -75,7 +87,7 @@ pub async fn start_mirror_session(
     )
     .await?;
 
-    // 2. Reserve an ephemeral local port for adb forward & another for local binary WebSocket
+    // 2. Reserve ephemeral local ports for adb forward & local binary WebSocket
     let adb_port = pick_free_tcp_port()?;
     let ws_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -96,7 +108,8 @@ pub async fn start_mirror_session(
     )
     .await?;
 
-    // 3. Spawn scrcpy-server v5.2 with ultra-low-latency flags
+    // 3. Spawn scrcpy-server v5.2 with ultra-low-latency video + optional RAW PCM PC audio
+    let audio_enabled = settings.audio_enabled;
     let mut server_args = vec![
         format!("CLASSPATH={REMOTE_SERVER_PATH}"),
         "app_process".to_string(),
@@ -106,7 +119,7 @@ pub async fn start_mirror_session(
         format!("scid={scid_hex}"),
         "log_level=warn".to_string(),
         "video=true".to_string(),
-        "audio=false".to_string(),
+        format!("audio={audio_enabled}"),
         "video_codec=h264".to_string(),
         format!("video_bit_rate={}", settings.bitrate_mbps * 1_000_000),
         "tunnel_forward=true".to_string(),
@@ -120,6 +133,10 @@ pub async fn start_mirror_session(
         "send_dummy_byte=true".to_string(),
         "send_stream_meta=true".to_string(),
     ];
+    if audio_enabled {
+        server_args.push("audio_codec=raw".to_string());
+        server_args.push("audio_source=output".to_string());
+    }
     if settings.max_fps > 0 {
         server_args.push(format!("max_fps={}", settings.max_fps));
     }
@@ -135,10 +152,10 @@ pub async fn start_mirror_session(
         .spawn()
         .map_err(|e| format!("无法在手机端启动 scrcpy-server: {e}"))?;
 
-    // 4. Handshake TCP sockets (video first + read dummy byte, then control)
-    let (mut video_stream, control_stream) =
-        match connect_scrcpy_sockets(adb_port, &mut child).await {
-            Ok(pair) => pair,
+    // 4. Handshake TCP sockets in exact scrcpy order: Video -> (Audio) -> Control
+    let (mut video_stream, audio_stream, control_stream) =
+        match connect_scrcpy_sockets(adb_port, audio_enabled, &mut child).await {
+            Ok(triple) => triple,
             Err(e) => {
                 let _ = child.kill().await;
                 let _ = run_adb(
@@ -150,7 +167,7 @@ pub async fn start_mirror_session(
             }
         };
 
-    // 5. Read 64-byte device name + 4-byte codec id
+    // 5. Read 64-byte device name + 4-byte video codec id
     let mut name_buf = [0u8; DEVICE_NAME_FIELD_LEN];
     video_stream
         .read_exact(&mut name_buf)
@@ -173,6 +190,12 @@ pub async fn start_mirror_session(
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let (control_tx, control_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (audio_cmd_tx, audio_cmd_rx) = if audio_enabled {
+        let (tx, rx) = mpsc::unbounded_channel::<AudioCommand>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
 
     if settings.turn_screen_off_on_start {
         let _ = control_tx.send(encode_set_display_power(false));
@@ -182,6 +205,7 @@ pub async fn start_mirror_session(
     let control_tx_clone = control_tx.clone();
     let app_clone = app.clone();
     let clipboard_sync = settings.clipboard_sync;
+    let audio_volume = settings.audio_volume;
     let serial_clone = serial.clone();
 
     tokio::spawn(async move {
@@ -189,24 +213,33 @@ pub async fn start_mirror_session(
             app_clone.clone(),
             ws_listener,
             video_stream,
+            audio_stream,
             control_stream,
             device_name_clone,
             clipboard_sync,
+            audio_volume,
             control_tx_clone,
             control_rx,
+            audio_cmd_rx,
             stop_rx,
         )
         .await
         {
-            let _ = app_clone.emit("mirror-ended", serde_json::json!({
-                "serial": serial_clone,
-                "reason": err,
-            }));
+            let _ = app_clone.emit(
+                "mirror-ended",
+                serde_json::json!({
+                    "serial": serial_clone,
+                    "reason": err,
+                }),
+            );
         } else {
-            let _ = app_clone.emit("mirror-ended", serde_json::json!({
-                "serial": serial_clone,
-                "reason": "closed",
-            }));
+            let _ = app_clone.emit(
+                "mirror-ended",
+                serde_json::json!({
+                    "serial": serial_clone,
+                    "reason": "closed",
+                }),
+            );
         }
     });
 
@@ -214,6 +247,7 @@ pub async fn start_mirror_session(
         serial: serial.clone(),
         ws_port,
         device_name,
+        audio_enabled,
     };
     let active = ActiveSession {
         serial,
@@ -221,6 +255,7 @@ pub async fn start_mirror_session(
         adb_path: runtime.adb_path,
         stop_tx,
         control_tx,
+        audio_cmd_tx,
         server_child: Some(child),
     };
 
@@ -229,36 +264,52 @@ pub async fn start_mirror_session(
 
 async fn connect_scrcpy_sockets(
     adb_port: u16,
+    audio_enabled: bool,
     child: &mut Child,
-) -> Result<(TcpStream, TcpStream), String> {
+) -> Result<(TcpStream, Option<TcpStream>, TcpStream), String> {
     let addr = format!("127.0.0.1:{adb_port}");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
 
     let video_stream = loop {
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("手机端投屏服务提前退出（状态码：{status}），请确认手机已解锁并允许 USB 调试。"));
+            return Err(format!(
+                "手机端投屏服务提前退出（状态码：{status}），请确认手机已解锁并允许 USB 调试。"
+            ));
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err("连接手机投屏服务超时，请重新插拔数据线或重新授权 USB 调试。".to_string());
+            return Err("连接手机投屏服务超时，请重新插拔数据线或重新连接无线网络。".to_string());
         }
 
         match TcpStream::connect(&addr).await {
             Ok(mut stream) => {
                 let _ = stream.set_nodelay(true);
                 let mut dummy = [0u8; 1];
-                match tokio::time::timeout(Duration::from_millis(800), stream.read_exact(&mut dummy))
-                    .await
+                match tokio::time::timeout(
+                    Duration::from_millis(900),
+                    stream.read_exact(&mut dummy),
+                )
+                .await
                 {
                     Ok(Ok(_)) if dummy[0] == 0 => break stream,
                     _ => {
-                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }
             Err(_) => {
-                tokio::time::sleep(Duration::from_millis(45)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+    };
+
+    let audio_stream = if audio_enabled {
+        let sock = TcpStream::connect(&addr)
+            .await
+            .map_err(|e| format!("无法建立音频通道: {e}"))?;
+        let _ = sock.set_nodelay(true);
+        Some(sock)
+    } else {
+        None
     };
 
     let control_stream = TcpStream::connect(&addr)
@@ -266,7 +317,87 @@ async fn connect_scrcpy_sockets(
         .map_err(|e| format!("无法建立控制通道: {e}"))?;
     let _ = control_stream.set_nodelay(true);
 
-    Ok((video_stream, control_stream))
+    Ok((video_stream, audio_stream, control_stream))
+}
+
+async fn run_audio_loop(
+    mut audio_stream: TcpStream,
+    initial_volume: u32,
+    mut audio_cmd_rx: mpsc::UnboundedReceiver<AudioCommand>,
+    ws_out_tx: mpsc::Sender<Vec<u8>>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    // 1. Read 4-byte audio codec id (0 = gracefully disabled on Android < 11)
+    let codec_id = tokio::select! {
+        _ = stop_rx.changed() => return,
+        res = audio_stream.read_u32() => match res {
+            Ok(id) => id,
+            Err(_) => return,
+        },
+    };
+
+    if codec_id == 0 || codec_id == 1 {
+        let _ = ws_out_tx
+            .try_send(encode_ws_text(
+                WS_TAG_STATUS,
+                "当前手机暂不支持系统音频转发（需 Android 11+），已仅投屏画面",
+            ));
+        return;
+    }
+    if codec_id != CODEC_ID_RAW_AUDIO {
+        return;
+    }
+
+    let mut player = match AudioPlayer::start(initial_volume) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = ws_out_tx.try_send(encode_ws_text(WS_TAG_STATUS, &msg));
+            return;
+        }
+    };
+
+    let mut header = [0u8; 12];
+    let mut pcm_buf: Vec<u8> = Vec::with_capacity(8192);
+
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => break,
+            cmd = audio_cmd_rx.recv() => {
+                match cmd {
+                    Some(AudioCommand::SetMuted(m)) => player.set_muted(m),
+                    Some(AudioCommand::SetVolume(v)) => player.set_volume_pct(v),
+                    None => {}
+                }
+            }
+            res = audio_stream.read_exact(&mut header) => {
+                if res.is_err() {
+                    break;
+                }
+                let hi = u64::from_be_bytes([
+                    header[0], header[1], header[2], header[3],
+                    header[4], header[5], header[6], header[7],
+                ]);
+                let size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+                if size == 0 || size > 1024 * 1024 {
+                    continue;
+                }
+                pcm_buf.resize(size, 0);
+                let read_body = tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    r = audio_stream.read_exact(&mut pcm_buf) => r,
+                };
+                if read_body.is_err() {
+                    break;
+                }
+                let is_config = (hi & PACKET_FLAG_CONFIG) != 0;
+                if !is_config {
+                    player.push_pcm_i16_le(&pcm_buf);
+                }
+            }
+        }
+    }
+
+    player.stop();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -274,14 +405,16 @@ async fn run_bridge_loop(
     app: AppHandle,
     ws_listener: TcpListener,
     mut video_stream: TcpStream,
+    audio_stream: Option<TcpStream>,
     control_stream: TcpStream,
     device_name: String,
     clipboard_sync: bool,
+    audio_volume: u32,
     control_tx: mpsc::UnboundedSender<Vec<u8>>,
     mut control_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    audio_cmd_rx: Option<mpsc::UnboundedReceiver<AudioCommand>>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    // Wait for frontend WebSocket client (usually <30ms after start_mirror returns)
     let accept_res = tokio::select! {
         res = tokio::time::timeout(Duration::from_secs(10), ws_listener.accept()) => res,
         _ = stop_rx.changed() => return Ok(()),
@@ -297,15 +430,29 @@ async fn run_bridge_loop(
         .map_err(|e| format!("WebSocket 握手失败: {e}"))?;
     let (mut ws_sink, mut ws_source) = ws_stream.split();
 
-    let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<Vec<u8>>(256);
     let _ = ws_out_tx
         .send(encode_ws_text(WS_TAG_DEVICE_META, &device_name))
         .await;
 
     let (mut ctrl_read, mut ctrl_write) = control_stream.into_split();
-
-    // Shared deduplication string so Windows <-> Android clipboard sync never loops
     let last_clipboard = Arc::new(Mutex::new(String::new()));
+
+    // Task 0: Native Windows WASAPI audio playback task (runs independently of WebView2!)
+    let audio_handle = match (audio_stream, audio_cmd_rx) {
+        (Some(sock), Some(cmd_rx)) => {
+            let ws_tx_audio = ws_out_tx.clone();
+            let stop_audio = stop_rx.clone();
+            Some(tokio::spawn(run_audio_loop(
+                sock,
+                audio_volume,
+                cmd_rx,
+                ws_tx_audio,
+                stop_audio,
+            )))
+        }
+        _ => None,
+    };
 
     // Task 1: Pump outgoing binary frames to WebSocket
     let mut stop_ws_out = stop_rx.clone();
@@ -410,7 +557,6 @@ async fn run_bridge_loop(
         if !clipboard_sync {
             return;
         }
-        // Snapshot initial Windows clipboard so we don't overwrite phone clipboard on connect
         if let Ok(Ok(initial)) = tokio::task::spawn_blocking(|| {
             arboard::Clipboard::new().and_then(|mut cb| cb.get_text())
         })
@@ -457,7 +603,8 @@ async fn run_bridge_loop(
         }
     });
 
-    // Main loop: Pump H.264 packets from Android video socket with zero buffering delay
+    // Main loop: Pump H.264 packets IN STRICT ORDER — NEVER drop P-frames mid-GOP
+    // (dropping even one H.264 delta frame corrupts the DPB reference buffer and causes smearing!).
     let mut header_buf = [0u8; 12];
     let mut payload_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
@@ -502,12 +649,11 @@ async fn run_bridge_loop(
                 }
 
                 let frame = encode_ws_video_packet(is_config, is_keyframe, pts, &payload_buf);
-                // Critical latency protection: never drop config or keyframe; drop delta if WS queue backs up
-                if is_config || is_keyframe {
-                    if ws_out_tx.send(frame).await.is_err() {
-                        break Ok(());
-                    }
-                } else if ws_out_tx.try_send(frame).is_err() && ws_out_tx.is_closed() {
+                let sent = tokio::select! {
+                    _ = stop_rx.changed() => break Ok(()),
+                    res = ws_out_tx.send(frame) => res,
+                };
+                if sent.is_err() {
                     break Ok(());
                 }
             }
@@ -518,6 +664,9 @@ async fn run_bridge_loop(
         let _ = ws_out_tx.try_send(encode_ws_text(WS_TAG_STATUS, msg));
     }
 
+    if let Some(h) = audio_handle {
+        h.abort();
+    }
     ws_out_handle.abort();
     ws_in_handle.abort();
     ctrl_write_handle.abort();

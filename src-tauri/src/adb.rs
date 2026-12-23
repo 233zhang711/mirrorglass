@@ -200,15 +200,48 @@ pub fn parse_devices_output(output: &str) -> Vec<AdbDevice> {
 }
 
 pub fn parse_ip_route_output(output: &str) -> Option<String> {
+    // Strictly prefer Wi-Fi / LAN interfaces; NEVER pick 5G cellular (rmnet/ccmni) or VPN (tun/wg)
+    let mut fallback_non_cellular: Option<String> = None;
     for line in output.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut dev_name: Option<&str> = None;
+        let mut src_ip: Option<&str> = None;
         for pair in tokens.windows(2) {
-            if pair[0] == "src" && is_lan_ipv4(pair[1]) {
-                return Some(pair[1].to_string());
+            if pair[0] == "dev" {
+                dev_name = Some(pair[1]);
+            } else if pair[0] == "src" && is_lan_ipv4(pair[1]) {
+                src_ip = Some(pair[1]);
             }
         }
+        let (Some(dev), Some(ip)) = (dev_name, src_ip) else {
+            continue;
+        };
+        if is_wifi_interface(dev) {
+            return Some(ip.to_string());
+        }
+        if !is_cellular_or_vpn_interface(dev) && fallback_non_cellular.is_none() {
+            fallback_non_cellular = Some(ip.to_string());
+        }
     }
-    None
+    fallback_non_cellular
+}
+
+fn is_wifi_interface(dev: &str) -> bool {
+    dev.starts_with("wlan")
+        || dev.starts_with("swlan")
+        || dev.starts_with("ap")
+        || dev.starts_with("eth")
+}
+
+fn is_cellular_or_vpn_interface(dev: &str) -> bool {
+    dev.starts_with("rmnet")
+        || dev.starts_with("ccmni")
+        || dev.starts_with("tun")
+        || dev.starts_with("wg")
+        || dev.starts_with("ppp")
+        || dev.starts_with("dummy")
+        || dev.starts_with("lo")
+        || dev.starts_with("v4-")
 }
 
 pub fn parse_ip_addr_output(output: &str) -> Option<String> {
@@ -234,12 +267,8 @@ fn is_lan_ipv4(ip: &str) -> bool {
 }
 
 pub async fn get_device_wifi_ip(adb_path: &Path, serial: &str) -> Result<String, String> {
-    if let Ok(route) = run_adb(adb_path, &["-s", serial, "shell", "ip", "route"]).await {
-        if let Some(ip) = parse_ip_route_output(&route) {
-            return Ok(ip);
-        }
-    }
-    for iface in ["wlan0", "wlan1", "eth0"] {
+    // 1. Query explicit Wi-Fi interfaces first so 5G cellular / VPN interfaces never hijack detection
+    for iface in ["wlan0", "wlan1", "swlan0", "ap0", "eth0"] {
         if let Ok(addr) = run_adb(
             adb_path,
             &["-s", serial, "shell", "ip", "-f", "inet", "addr", "show", iface],
@@ -251,7 +280,13 @@ pub async fn get_device_wifi_ip(adb_path: &Path, serial: &str) -> Result<String,
             }
         }
     }
-    Err("未能获取手机局域网 IP，请确认手机和电脑连接到同一个 Wi-Fi。".to_string())
+    // 2. Fallback to filtered `ip route` (ignoring rmnet/ccmni/tun/wg)
+    if let Ok(route) = run_adb(adb_path, &["-s", serial, "shell", "ip", "route"]).await {
+        if let Some(ip) = parse_ip_route_output(&route) {
+            return Ok(ip);
+        }
+    }
+    Err("未能获取手机 Wi-Fi 局域网 IP，请确认手机已开启 Wi-Fi 并与电脑连在同一路由器下。".to_string())
 }
 
 pub async fn switch_to_wireless(adb_path: &Path, serial: &str) -> Result<String, String> {
@@ -262,17 +297,49 @@ pub async fn switch_to_wireless(adb_path: &Path, serial: &str) -> Result<String,
     run_adb(adb_path, &["-s", serial, "tcpip", "5555"]).await?;
 
     let target = format!("{ip}:5555");
-    for _ in 0..6 {
-        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+    // Give adbd enough settle time to restart listening on TCP 5555
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    for _ in 0..8 {
         if let Ok(out) = run_adb(adb_path, &["connect", &target]).await {
             if out.contains("connected") || out.contains("already connected") {
-                return Ok(target);
+                // Verify target is genuinely listed as online `device` before handing back
+                if let Ok(devices) = list_devices(adb_path).await {
+                    if devices
+                        .iter()
+                        .any(|d| d.serial == target && d.state == "device")
+                    {
+                        return Ok(target);
+                    }
+                }
             }
         }
+        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
     }
     Err(format!(
-        "已开启手机 5555 端口，但连接 {target} 超时，请确认电脑与手机在同一 Wi-Fi 网段。"
+        "已开启手机 5555 端口，但无线连接 {target} 超时。请检查：① 手机和电脑在同一 Wi-Fi；② 手机若开了代理/VPN 可先关闭或放行局域网；③ Windows 防火墙允许 adb.exe。"
     ))
+}
+
+pub async fn pair_wireless(
+    adb_path: &Path,
+    pair_address: &str,
+    pairing_code: &str,
+) -> Result<String, String> {
+    let addr = pair_address.trim();
+    let code = pairing_code.trim();
+    if addr.is_empty() || !addr.contains(':') {
+        return Err("请输入完整的配对地址（格式如 192.168.1.50:37123）".to_string());
+    }
+    if code.is_empty() {
+        return Err("请输入手机上显示的 6 位无线配对码".to_string());
+    }
+    let out = run_adb(adb_path, &["pair", addr, code]).await?;
+    if out.to_lowercase().contains("successfully paired") {
+        Ok(out)
+    } else {
+        Err(format!("无线配对失败：{out}"))
+    }
 }
 
 pub async fn connect_wireless(adb_path: &Path, address: &str) -> Result<String, String> {
@@ -363,12 +430,19 @@ ABCD999                unauthorized transport_id:3
     }
 
     #[test]
-    fn parses_wifi_ip_from_route_and_addr() {
-        let route = "192.168.31.0/24 dev wlan0 proto kernel scope link src 192.168.31.128\n";
+    fn parses_wifi_ip_ignoring_cellular_and_vpn() {
+        let route = "\
+10.64.0.0/16 dev rmnet_data0 proto kernel scope link src 10.64.12.99
+172.19.0.0/30 dev tun0 proto kernel scope link src 172.19.0.1
+192.168.31.0/24 dev wlan0 proto kernel scope link src 192.168.31.128
+";
         assert_eq!(
             parse_ip_route_output(route).as_deref(),
             Some("192.168.31.128")
         );
+
+        let cellular_only = "10.64.0.0/16 dev rmnet_data0 proto kernel scope link src 10.64.12.99\n";
+        assert_eq!(parse_ip_route_output(cellular_only), None);
 
         let addr = "31: wlan0: <BROADCAST,MULTICAST,UP>\n    inet 10.0.0.88/24 brd 10.0.0.255 scope global wlan0\n";
         assert_eq!(parse_ip_addr_output(addr).as_deref(), Some("10.0.0.88"));

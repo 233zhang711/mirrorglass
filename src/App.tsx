@@ -6,6 +6,7 @@ import { WelcomeView } from "./components/WelcomeView";
 import {
   ANDROID_KEYCODE,
   CTRL_EXPAND_NOTIFICATION_PANEL,
+  CTRL_RESET_VIDEO,
   CTRL_ROTATE_DEVICE,
   encodeEmptyControl,
 } from "./lib/scrcpyControl";
@@ -20,8 +21,11 @@ import {
   listenFileDrop,
   listenMirrorEnded,
   minimizeWindow,
+  pairWireless,
   saveScreenshot,
   setAlwaysOnTop,
+  setAudioMuted,
+  setAudioVolume,
   setDisplayPower,
   startMirror,
   stopMirror,
@@ -48,6 +52,8 @@ export const App: React.FC = () => {
   const [deviceName, setDeviceName] = useState("");
   const [fps, setFps] = useState(0);
   const [screenOff, setScreenOff] = useState(false);
+  const [audioMuted, setAudioMutedState] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
   const [switchingWifi, setSwitchingWifi] = useState(false);
   const [dragHovering, setDragHovering] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -55,6 +61,7 @@ export const App: React.FC = () => {
   const controlApiRef = useRef<MirrorControlApi | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const userDisconnectedRef = useRef(false);
+  const switchingWifiRef = useRef(false);
   const sessionRef = useRef<MirrorSessionInfo | null>(null);
   const connectingRef = useRef<string | null>(null);
   const settingsRef = useRef<MirrorSettings>(DEFAULT_SETTINGS);
@@ -70,7 +77,7 @@ export const App: React.FC = () => {
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
-    }, 2400);
+    }, 2800);
   }, []);
 
   const refreshDevices = useCallback(async () => {
@@ -82,34 +89,35 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const connectToSerial = useCallback(
-    async (serial: string) => {
-      if (connectingRef.current) return;
-      userDisconnectedRef.current = false;
-      setErrorMessage(null);
-      setConnectingSerial(serial);
-      try {
-        const info = await startMirror(serial);
-        setSession(info);
-        setDeviceName(info.deviceName || serial);
-        setScreenOff(settingsRef.current.turnScreenOffOnStart);
-        setFps(0);
-      } catch (err) {
-        setErrorMessage(String(err));
-        await unlockWindowAspect();
-      } finally {
-        setConnectingSerial(null);
-      }
-    },
-    []
-  );
+  const connectToSerial = useCallback(async (serial: string) => {
+    if (connectingRef.current) return;
+    userDisconnectedRef.current = false;
+    setErrorMessage(null);
+    setConnectingSerial(serial);
+    try {
+      const info = await startMirror(serial);
+      setSession(info);
+      setDeviceName(info.deviceName || serial);
+      setScreenOff(settingsRef.current.turnScreenOffOnStart);
+      setAudioMutedState(false);
+      setControlsOpen(false);
+      setFps(0);
+    } catch (err) {
+      setErrorMessage(String(err));
+      await unlockWindowAspect();
+    } finally {
+      setConnectingSerial(null);
+    }
+  }, []);
 
   const disconnectCurrent = useCallback(async () => {
     userDisconnectedRef.current = true;
+    setControlsOpen(false);
     await stopMirror();
     setSession(null);
     setFps(0);
     setScreenOff(false);
+    setAudioMutedState(false);
     await refreshDevices();
   }, [refreshDevices]);
 
@@ -135,9 +143,10 @@ export const App: React.FC = () => {
         if (!mounted) return;
         setDevices(nextDevices);
 
-        // Plug-and-play USB auto-connect when idle
+        // Plug-and-play USB auto-connect when idle (NEVER hijack during Wi-Fi switch!)
         if (
-          cfg.autoConnect &&
+          settingsRef.current.autoConnect &&
+          !switchingWifiRef.current &&
           !userDisconnectedRef.current &&
           !sessionRef.current &&
           !connectingRef.current
@@ -151,8 +160,11 @@ export const App: React.FC = () => {
 
       unlistenEnded = await listenMirrorEnded((payload) => {
         if (!mounted) return;
+        // Ignore intentional shutdowns during USB -> Wi-Fi transition
+        if (switchingWifiRef.current) return;
         if (sessionRef.current && sessionRef.current.serial === payload.serial) {
           setSession(null);
+          setControlsOpen(false);
           setFps(0);
           setScreenOff(false);
           void unlockWindowAspect();
@@ -189,7 +201,6 @@ export const App: React.FC = () => {
         }
       );
 
-      // Auto-connect immediately if a ready USB device is already plugged in at startup
       if (cfg.autoConnect) {
         const readyUsb = initialDevices.find((d) => d.state === "device" && !d.isWireless);
         if (readyUsb) {
@@ -217,6 +228,26 @@ export const App: React.FC = () => {
     }
   }, [showToast]);
 
+  const handleToggleAudioMuted = useCallback(async () => {
+    const next = !audioMuted;
+    try {
+      await setAudioMuted(next);
+      setAudioMutedState(next);
+      showToast(next ? "已静音电脑端声音" : "已恢复电脑端声音");
+    } catch (err) {
+      showToast(String(err));
+    }
+  }, [audioMuted, showToast]);
+
+  const handleChangeAudioVolume = useCallback(async (volume: number) => {
+    setSettings((prev) => ({ ...prev, audioVolume: volume }));
+    try {
+      await setAudioVolume(volume);
+    } catch {
+      // ignore transient slider errors
+    }
+  }, []);
+
   const handleToggleScreenPower = useCallback(async () => {
     const nextOff = !screenOff;
     try {
@@ -230,23 +261,58 @@ export const App: React.FC = () => {
 
   const handleSwitchToWireless = useCallback(async () => {
     const cur = sessionRef.current;
-    if (!cur || switchingWifi) return;
+    if (!cur || switchingWifiRef.current) return;
+
+    switchingWifiRef.current = true;
+    userDisconnectedRef.current = true;
     setSwitchingWifi(true);
-    showToast("正在开启无线投屏…");
+    setControlsOpen(false);
+    showToast("正在识别手机 Wi-Fi 并切换无线连接…");
+
     try {
+      // Backend cleanly stops USB session first, gets wlan0 IP (ignoring 5G/VPN), runs tcpip 5555 & verifies adb connect
       const address = await switchToWireless(cur.serial, deviceName);
+      setSession(null);
+
       const updated = await getSettings();
       setSettings(updated);
-      await stopMirror();
-      setSession(null);
-      await connectToSerial(address);
-      showToast(`已切换至无线 (${address})，现在可拔掉数据线`);
+      await refreshDevices();
+
+      // Connect explicitly to the verified Wi-Fi TCP address (never back to USB!)
+      const info = await startMirror(address);
+      setSession(info);
+      setDeviceName(info.deviceName || deviceName || address);
+      setScreenOff(settingsRef.current.turnScreenOffOnStart);
+      setAudioMutedState(false);
+      setFps(0);
+      userDisconnectedRef.current = false;
+      showToast(`已切换至 Wi-Fi 投屏 (${address})，现在可以拔掉数据线`);
     } catch (err) {
-      showToast(String(err));
+      setSession(null);
+      await unlockWindowAspect();
+      setErrorMessage(String(err));
+      showToast(`切换无线失败：${String(err)}`);
+      await refreshDevices();
     } finally {
+      switchingWifiRef.current = false;
       setSwitchingWifi(false);
     }
-  }, [connectToSerial, deviceName, showToast, switchingWifi]);
+  }, [deviceName, refreshDevices, showToast]);
+
+  const handlePairWifiDevice = useCallback(
+    async (pairAddress: string, pairingCode: string): Promise<boolean> => {
+      setErrorMessage(null);
+      try {
+        await pairWireless(pairAddress, pairingCode);
+        showToast("无线配对成功！请填入手机「无线调试」页面显示的 IP:端口 进行连接");
+        return true;
+      } catch (err) {
+        setErrorMessage(String(err));
+        return false;
+      }
+    },
+    [showToast]
+  );
 
   const handleConnectWifiAddress = useCallback(
     async (address: string) => {
@@ -280,7 +346,7 @@ export const App: React.FC = () => {
         copied = true;
       }
     } catch {
-      // Clipboard image write may be unavailable in some contexts; still save file
+      // Clipboard write may fail in restricted states; still save PNG file
     }
 
     try {
@@ -292,6 +358,11 @@ export const App: React.FC = () => {
     }
   }, [showToast]);
 
+  const handleRefreshVideo = useCallback(() => {
+    controlApiRef.current?.sendRaw(encodeEmptyControl(CTRL_RESET_VIDEO));
+    showToast("已刷新画面关键帧");
+  }, [showToast]);
+
   const handleUpdateSettings = useCallback(
     async (next: MirrorSettings, reconnect = false) => {
       try {
@@ -299,10 +370,15 @@ export const App: React.FC = () => {
         setSettings(saved);
         if (reconnect && sessionRef.current) {
           const serial = sessionRef.current.serial;
-          await stopMirror();
-          setSession(null);
-          await connectToSerial(serial);
-          showToast("画质设置已应用");
+          switchingWifiRef.current = true;
+          try {
+            await stopMirror();
+            setSession(null);
+            await connectToSerial(serial);
+            showToast("设置已生效");
+          } finally {
+            switchingWifiRef.current = false;
+          }
         }
       } catch (err) {
         showToast(String(err));
@@ -311,9 +387,13 @@ export const App: React.FC = () => {
     [connectToSerial, showToast]
   );
 
-  // Global keyboard shortcuts when mirroring
+  // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && controlsOpen) {
+        setControlsOpen(false);
+        return;
+      }
       if (!e.altKey) return;
       const code = e.code;
       if (code === "KeyT") {
@@ -321,6 +401,12 @@ export const App: React.FC = () => {
         void handleToggleAlwaysOnTop();
       } else if (!sessionRef.current) {
         return;
+      } else if (code === "KeyC") {
+        e.preventDefault();
+        setControlsOpen((v) => !v);
+      } else if (code === "KeyM") {
+        e.preventDefault();
+        void handleToggleAudioMuted();
       } else if (code === "KeyO") {
         e.preventDefault();
         void handleToggleScreenPower();
@@ -336,6 +422,9 @@ export const App: React.FC = () => {
       } else if (code === "KeyS") {
         e.preventDefault();
         void handleScreenshot();
+      } else if (code === "F5") {
+        e.preventDefault();
+        handleRefreshVideo();
       } else if (code === "KeyW" && !sessionRef.current.serial.includes(":")) {
         e.preventDefault();
         void handleSwitchToWireless();
@@ -344,9 +433,12 @@ export const App: React.FC = () => {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    controlsOpen,
+    handleRefreshVideo,
     handleScreenshot,
     handleSwitchToWireless,
     handleToggleAlwaysOnTop,
+    handleToggleAudioMuted,
     handleToggleScreenPower,
   ]);
 
@@ -367,20 +459,29 @@ export const App: React.FC = () => {
               controlApiRef.current = api;
             }}
             onClipboardFromPhone={() => showToast("已同步手机剪贴板")}
+            onScreenInteract={() => {
+              if (controlsOpen) setControlsOpen(false);
+            }}
           />
 
           <FloatingCapsules
+            open={controlsOpen}
+            onOpenChange={setControlsOpen}
             deviceName={deviceName}
             isWireless={isWireless}
             fps={fps}
             alwaysOnTop={settings.alwaysOnTop}
             screenOff={screenOff}
+            audioMuted={audioMuted}
             switchingWifi={switchingWifi}
             settings={settings}
             onToggleAlwaysOnTop={() => void handleToggleAlwaysOnTop()}
+            onToggleAudioMuted={() => void handleToggleAudioMuted()}
+            onChangeAudioVolume={(v) => void handleChangeAudioVolume(v)}
             onToggleScreenPower={() => void handleToggleScreenPower()}
             onSwitchToWireless={() => void handleSwitchToWireless()}
             onScreenshot={() => void handleScreenshot()}
+            onRefreshVideo={handleRefreshVideo}
             onDisconnect={() => void disconnectCurrent()}
             onCloseApp={() => void closeWindow()}
             onUpdateSettings={(next, reconnect) => void handleUpdateSettings(next, reconnect)}
@@ -417,6 +518,7 @@ export const App: React.FC = () => {
           onRefresh={() => void refreshDevices()}
           onConnectDevice={(serial) => void connectToSerial(serial)}
           onConnectWifiAddress={handleConnectWifiAddress}
+          onPairWifiDevice={handlePairWifiDevice}
           onToggleAlwaysOnTop={() => void handleToggleAlwaysOnTop()}
           onToggleAutoConnect={(enabled) =>
             void handleUpdateSettings({ ...settings, autoConnect: enabled }, false)

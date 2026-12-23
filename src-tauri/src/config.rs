@@ -2,6 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_volume() -> u32 {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedWifiDevice {
@@ -20,6 +28,10 @@ pub struct MirrorSettings {
     pub stay_awake: bool,
     pub turn_screen_off_on_start: bool,
     pub clipboard_sync: bool,
+    #[serde(default = "default_true")]
+    pub audio_enabled: bool,
+    #[serde(default = "default_volume")]
+    pub audio_volume: u32,
     pub saved_wifi_devices: Vec<SavedWifiDevice>,
 }
 
@@ -34,6 +46,8 @@ impl Default for MirrorSettings {
             stay_awake: true,
             turn_screen_off_on_start: false,
             clipboard_sync: true,
+            audio_enabled: true,
+            audio_volume: 100,
             saved_wifi_devices: Vec::new(),
         }
     }
@@ -48,6 +62,7 @@ impl MirrorSettings {
         if self.max_size > 0 && self.max_size < 480 {
             self.max_size = 480;
         }
+        self.audio_volume = self.audio_volume.min(100);
         if self.saved_wifi_devices.len() > 16 {
             self.saved_wifi_devices.truncate(16);
         }
@@ -81,7 +96,8 @@ pub fn load_settings() -> MirrorSettings {
 }
 
 pub fn save_settings(settings: &MirrorSettings) -> Result<(), String> {
-    let path = config_file_path().ok_or_else(|| "Unable to resolve config directory".to_string())?;
+    let path =
+        config_file_path().ok_or_else(|| "Unable to resolve config directory".to_string())?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
     }
@@ -99,6 +115,7 @@ mod tests {
         let mut s = MirrorSettings {
             bitrate_mbps: 100,
             max_size: 100,
+            audio_volume: 150,
             ..Default::default()
         };
         s.remember_wifi_device("192.168.1.50:5555".into(), "Pixel 8".into());
@@ -106,11 +123,31 @@ mod tests {
         let s = s.sanitized();
         assert_eq!(s.bitrate_mbps, 50);
         assert_eq!(s.max_size, 480);
+        assert_eq!(s.audio_volume, 100);
+        assert!(s.audio_enabled);
         assert_eq!(s.saved_wifi_devices.len(), 1);
         assert_eq!(s.saved_wifi_devices[0].name, "Pixel 8 Pro");
 
         let json = serde_json::to_string(&s).unwrap();
         let parsed: MirrorSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, s);
+    }
+
+    #[test]
+    fn upgrades_v010_json_without_audio_fields() {
+        let v010_json = r#"{
+            "bitrateMbps": 12,
+            "maxFps": 0,
+            "maxSize": 0,
+            "alwaysOnTop": false,
+            "autoConnect": true,
+            "stayAwake": true,
+            "turnScreenOffOnStart": false,
+            "clipboardSync": true,
+            "savedWifiDevices": []
+        }"#;
+        let parsed: MirrorSettings = serde_json::from_str(v010_json).unwrap();
+        assert!(parsed.audio_enabled);
+        assert_eq!(parsed.audio_volume, 100);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mirrorglass"
-version = "0.1.0"
+version = "0.2.0"
 description = "Ultra-low-latency, Mac-minimalist Android screen mirroring for Windows"
 authors = ["MirrorGlass Contributors"]
 edition = "2021"
@@ -24,6 +24,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
 arboard = "3"
+cpal = "0.15"
 dirs = "6"
 rand = "0.8"
 

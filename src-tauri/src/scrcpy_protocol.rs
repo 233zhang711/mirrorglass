@@ -6,6 +6,7 @@ pub const SCRCPY_VERSION: &str = "5.2";
 
 pub const DEVICE_NAME_FIELD_LEN: usize = 64;
 pub const CODEC_ID_H264: u32 = 0x6832_3634;
+pub const CODEC_ID_RAW_AUDIO: u32 = 0x0072_6177;
 
 pub const PACKET_FLAG_SESSION: u64 = 1u64 << 63;
 pub const PACKET_FLAG_CONFIG: u64 = 1u64 << 62;

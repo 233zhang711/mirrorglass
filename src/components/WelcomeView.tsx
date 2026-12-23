@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  KeyRound,
   Minus,
   Pin,
   RefreshCw,
@@ -22,6 +23,7 @@ interface WelcomeViewProps {
   onRefresh: () => void;
   onConnectDevice: (serial: string) => void;
   onConnectWifiAddress: (address: string) => Promise<void>;
+  onPairWifiDevice: (pairAddress: string, pairingCode: string) => Promise<boolean>;
   onToggleAlwaysOnTop: () => void;
   onToggleAutoConnect: (enabled: boolean) => void;
   onMinimize: () => void;
@@ -37,6 +39,7 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
   onRefresh,
   onConnectDevice,
   onConnectWifiAddress,
+  onPairWifiDevice,
   onToggleAlwaysOnTop,
   onToggleAutoConnect,
   onMinimize,
@@ -44,6 +47,12 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
 }) => {
   const [wifiInput, setWifiInput] = useState("");
   const [wifiBusy, setWifiBusy] = useState(false);
+
+  const [pairOpen, setPairOpen] = useState(false);
+  const [pairAddr, setPairAddr] = useState("");
+  const [pairCode, setPairCode] = useState("");
+  const [pairBusy, setPairBusy] = useState(false);
+
   const [guideOpen, setGuideOpen] = useState(false);
 
   const handleWifiSubmit = async (e: React.FormEvent) => {
@@ -55,6 +64,26 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
       setWifiInput("");
     } finally {
       setWifiBusy(false);
+    }
+  };
+
+  const handlePairSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pairAddr.trim() || !pairCode.trim() || pairBusy) return;
+    setPairBusy(true);
+    try {
+      const ok = await onPairWifiDevice(pairAddr.trim(), pairCode.trim());
+      if (ok) {
+        // Pre-fill the IP prefix into the connect input so user just types the wireless port
+        const ipPart = pairAddr.trim().split(":")[0];
+        if (ipPart && !wifiInput) {
+          setWifiInput(`${ipPart}:`);
+        }
+        setPairCode("");
+        setPairOpen(false);
+      }
+    } finally {
+      setPairBusy(false);
     }
   };
 
@@ -114,7 +143,7 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
             <Smartphone size={28} strokeWidth={1.6} />
           </div>
           <h1>连接你的 Android</h1>
-          <p className="hero-sub">插上数据线即自动映射，纯屏极简 · 硬件低延迟</p>
+          <p className="hero-sub">纯屏无遮挡 · 硬件低延迟 · 电脑同步出声</p>
         </div>
 
         {runtimeStatus && !runtimeStatus.ready && (
@@ -177,7 +206,7 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
                         {isUnauthorized
                           ? "请在手机屏幕上点击「允许 USB 调试」"
                           : isOffline
-                          ? "设备离线，请重新插拔数据线"
+                          ? "设备离线，请重新插拔数据线或重连无线"
                           : dev.isWireless
                           ? `无线 · ${dev.serial}`
                           : `USB · ${dev.serial}`}
@@ -193,15 +222,53 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
           )}
         </div>
 
-        {/* Manual / Saved Wireless Connect */}
+        {/* Wireless Connect + Android 11+ Native Pairing (Zero-Cable!) */}
         <div className="section-block">
           <div className="section-head">
-            <span>无线连接</span>
+            <span>Wi-Fi 无线连接（免数据线）</span>
+            <button
+              type="button"
+              className="text-link-btn"
+              onClick={() => setPairOpen((v) => !v)}
+            >
+              <KeyRound size={11} />
+              <span>{pairOpen ? "收起配对" : "首次无线配对"}</span>
+            </button>
           </div>
+
+          {pairOpen && (
+            <form className="pair-card" onSubmit={handlePairSubmit}>
+              <div className="pair-hint">
+                手机进入「开发者选项 → 无线调试 → 使用配对码配对设备」查看：
+              </div>
+              <div className="pair-inputs">
+                <input
+                  type="text"
+                  placeholder="配对 IP:端口 (如 192.168.1.5:37123)"
+                  value={pairAddr}
+                  onChange={(e) => setPairAddr(e.target.value)}
+                />
+                <input
+                  type="text"
+                  placeholder="6 位配对码"
+                  value={pairCode}
+                  onChange={(e) => setPairCode(e.target.value)}
+                />
+              </div>
+              <button
+                type="submit"
+                className="pair-submit-btn"
+                disabled={pairBusy || !pairAddr.trim() || !pairCode.trim()}
+              >
+                {pairBusy ? "正在配对…" : "完成无线配对"}
+              </button>
+            </form>
+          )}
+
           <form className="wifi-form" onSubmit={handleWifiSubmit}>
             <input
               type="text"
-              placeholder="输入手机 IP，如 192.168.1.50"
+              placeholder="输入 IP:端口（如 192.168.1.5:41235 或 192.168.1.5）"
               value={wifiInput}
               onChange={(e) => setWifiInput(e.target.value)}
             />
@@ -228,25 +295,27 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
           )}
         </div>
 
-        {/* Collapsible 3-step USB debugging hint */}
+        {/* Collapsible 3-step USB & Wi-Fi guide */}
         <div className="guide-block">
           <button
             type="button"
             className="guide-toggle"
             onClick={() => setGuideOpen((v) => !v)}
           >
-            <span>首次连接？如何开启 USB 调试</span>
+            <span>首次连接 / 拔掉 USB 断连说明</span>
             {guideOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
           </button>
           {guideOpen && (
             <ol className="guide-steps">
               <li>
-                打开手机 <strong>设置 → 关于手机</strong>，连续点击「版本号 / 系统版本」7 次开启开发者模式。
+                <strong>开启调试</strong>：设置 → 关于手机，连点「版本号」7 次 → 进入开发者选项开启 <strong>USB 调试</strong>（小米/OPPO 请同时开「USB 调试（安全设置）」）。
               </li>
               <li>
-                进入 <strong>开发者选项</strong>，打开 <strong>USB 调试</strong>（小米/OPPO 机型请同时开启「USB 调试（安全设置）」以允许键鼠触控）。
+                <strong>纯无线推荐（永不因拔线断连）</strong>：直接打开手机开发者选项里的 <strong>无线调试</strong>，点击上方「首次无线配对」输入配对码，之后直接输入「IP 地址和端口」即可全程无线连接。
               </li>
-              <li>用数据线连接电脑并在手机弹窗中勾选「一律允许」即可秒连；连上后可随时一键切无线。</li>
+              <li>
+                <strong>插线切无线防断连</strong>：若使用 USB 一键切无线，小米/华为/荣耀机型请开启「仅充电模式下允许 ADB 调试」，否则拔掉数据线时系统会重置 5555 端口。
+              </li>
             </ol>
           )}
         </div>

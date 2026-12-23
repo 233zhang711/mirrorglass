@@ -8,8 +8,10 @@ import {
   AMOTION_EVENT_ACTION_UP,
   AMOTION_EVENT_BUTTON_PRIMARY,
   ANDROID_KEYCODE,
+  CTRL_RESET_VIDEO,
   buildAndroidMetaState,
   encodeBackOrScreenOn,
+  encodeEmptyControl,
   encodeInjectText,
   encodeKeycode,
   encodeScrollEvent,
@@ -44,6 +46,7 @@ interface MirrorStageProps {
   onStreamClosed: (reason: string) => void;
   onReadyControlApi: (api: MirrorControlApi | null) => void;
   onClipboardFromPhone: (text: string) => void;
+  onScreenInteract?: () => void;
 }
 
 const textDecoder = new TextDecoder();
@@ -57,6 +60,7 @@ export const MirrorStage: React.FC<MirrorStageProps> = ({
   onStreamClosed,
   onReadyControlApi,
   onClipboardFromPhone,
+  onScreenInteract,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
@@ -76,6 +80,7 @@ export const MirrorStage: React.FC<MirrorStageProps> = ({
     onStreamClosed,
     onReadyControlApi,
     onClipboardFromPhone,
+    onScreenInteract,
   });
   callbacksRef.current = {
     onDeviceName,
@@ -85,6 +90,7 @@ export const MirrorStage: React.FC<MirrorStageProps> = ({
     onStreamClosed,
     onReadyControlApi,
     onClipboardFromPhone,
+    onScreenInteract,
   };
 
   useEffect(() => {
@@ -97,6 +103,12 @@ export const MirrorStage: React.FC<MirrorStageProps> = ({
         callbacksRef.current.onResolution(w, h);
       },
       onFps: (fps) => callbacksRef.current.onFps(fps),
+      onRequestKeyframe: () => {
+        const curWs = wsRef.current;
+        if (curWs && curWs.readyState === WebSocket.OPEN) {
+          curWs.send(encodeEmptyControl(CTRL_RESET_VIDEO));
+        }
+      },
       onError: (err) => callbacksRef.current.onStatusMessage(err),
     });
     decoderRef.current = decoder;
@@ -209,6 +221,8 @@ export const MirrorStage: React.FC<MirrorStageProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    callbacksRef.current.onScreenInteract?.();
+
     // Alt + Left-Drag moves the frameless pure-screen window effortlessly from anywhere
     if (e.altKey && e.button === 0) {
       e.preventDefault();
