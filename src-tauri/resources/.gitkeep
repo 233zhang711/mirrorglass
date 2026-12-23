@@ -1,0 +1,1 @@
+# Runtime binaries (adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll, scrcpy-server) are placed here by scripts/fetch-runtime.ps1 or GitHub Actions.

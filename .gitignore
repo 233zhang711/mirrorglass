@@ -1,0 +1,18 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-windows/
+src-tauri/target/
+
+# Bundled runtime binaries downloaded during build / CI (kept out of git)
+src-tauri/resources/adb.exe
+src-tauri/resources/AdbWinApi.dll
+src-tauri/resources/AdbWinUsbApi.dll
+src-tauri/resources/scrcpy-server
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
